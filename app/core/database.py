@@ -2,6 +2,82 @@ import sqlite3
 import os
 from app.core.config import cfg, DB_PATH
 
+# 🔥 全局变量：存储 PlaybackActivity 表的列名映射
+# 用于自动适配不同版本的 Playback Reporting 插件
+COLUMN_MAP = {}
+TABLE_EXISTS = False
+
+def detect_playback_table_schema():
+    """
+    🔥 自动检测 Playback Reporting 插件数据库结构
+    兼容 Emby 4.9.x 各版本可能的表结构变化
+    """
+    global COLUMN_MAP, TABLE_EXISTS
+    
+    if not os.path.exists(DB_PATH):
+        print(f"⚠️ Playback DB not found: {DB_PATH}")
+        return False
+    
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=10.0)
+        cur = conn.cursor()
+        
+        # 1. 检查表是否存在
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='PlaybackActivity'")
+        if not cur.fetchone():
+            print("⚠️ PlaybackActivity table not found in database")
+            conn.close()
+            TABLE_EXISTS = False
+            return False
+        
+        TABLE_EXISTS = True
+        
+        # 2. 获取表结构
+        cur.execute("PRAGMA table_info(PlaybackActivity)")
+        columns = [row[1] for row in cur.fetchall()]
+        conn.close()
+        
+        # 3. 构建列名映射 (标准名 -> 实际列名)
+        # 标准名使用 PascalCase，检测实际数据库使用的命名
+        standard_columns = [
+            'UserId', 'DateCreated', 'ItemId', 'ItemName', 'ItemType',
+            'PlayDuration', 'DeviceName', 'ClientName', 'PlayMethod'
+        ]
+        
+        for std_col in standard_columns:
+            if std_col in columns:
+                COLUMN_MAP[std_col] = std_col
+            elif std_col.lower() in [c.lower() for c in columns]:
+                # 找到大小写不敏感匹配
+                for col in columns:
+                    if col.lower() == std_col.lower():
+                        COLUMN_MAP[std_col] = col
+                        break
+            else:
+                # 尝试 snake_case 匹配
+                snake = ''.join(['_' + c.lower() if c.isupper() else c for c in std_col]).lstrip('_')
+                if snake in columns:
+                    COLUMN_MAP[std_col] = snake
+                    
+        print(f"✅ PlaybackActivity schema detected: {len(COLUMN_MAP)} columns mapped")
+        print(f"   Columns: {list(COLUMN_MAP.keys())}")
+        return True
+        
+    except Exception as e:
+        print(f"❌ Schema detection error: {e}")
+        return False
+
+def get_column(name):
+    """获取实际的列名"""
+    return COLUMN_MAP.get(name, name)
+
+def check_table_ready():
+    """检查 PlaybackActivity 表是否可用"""
+    global TABLE_EXISTS
+    if not TABLE_EXISTS:
+        detect_playback_table_schema()
+    return TABLE_EXISTS
+
 def init_db():
     # 确保数据库目录存在
     db_dir = os.path.dirname(DB_PATH)
@@ -56,7 +132,22 @@ def init_db():
         print(f"❌ DB Init Error: {e}")
 
 def query_db(query, args=(), one=False):
-    if not os.path.exists(DB_PATH): return None
+    """
+    执行数据库查询
+    🔥 首次调用时自动检测 PlaybackActivity 表结构
+    """
+    global TABLE_EXISTS
+    
+    if not os.path.exists(DB_PATH): 
+        return None
+    
+    # 首次查询时检测表结构
+    if not TABLE_EXISTS and 'PlaybackActivity' in query:
+        detect_playback_table_schema()
+        if not TABLE_EXISTS:
+            print(f"⚠️ PlaybackActivity table not ready, query skipped")
+            return [] if not one else None
+    
     try:
         conn = sqlite3.connect(DB_PATH, timeout=20.0)
         conn.row_factory = sqlite3.Row
@@ -71,24 +162,29 @@ def query_db(query, args=(), one=False):
             conn.close()
             return True
     except Exception as e: 
-        print(f"SQL Error: {e}")
+        print(f"SQL Error: {e} | Query: {query[:100]}")
         return None
 
 def get_base_filter(user_id_filter):
+    """
+    构建基础过滤条件
+    🔥 自动使用检测到的列名
+    """
     where = "WHERE 1=1"
     params = []
     
-    # 注意：插件数据库列名通常是 UserId (PascalCase)
-    # 如果您的插件版本不同，可能需要改为 user_id，但标准版是 UserId
+    # 获取实际的 UserId 列名
+    user_id_col = get_column('UserId')
+    
     if user_id_filter and user_id_filter != 'all':
-        where += " AND UserId = ?"
+        where += f" AND {user_id_col} = ?"
         params.append(user_id_filter)
     
     # 隐藏用户过滤
     hidden = cfg.get("hidden_users")
     if (not user_id_filter or user_id_filter == 'all') and hidden and len(hidden) > 0:
         placeholders = ','.join(['?'] * len(hidden))
-        where += f" AND UserId NOT IN ({placeholders})"
+        where += f" AND {user_id_col} NOT IN ({placeholders})"
         params.extend(hidden)
         
     return where, params

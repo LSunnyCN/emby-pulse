@@ -7,3 +7,5 @@ config/*
 !config/.gitkeep
 # 忽略本地测试数据
 *.db
+# 忽略ide文件
+.idea/
